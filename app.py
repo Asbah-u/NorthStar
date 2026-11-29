@@ -162,20 +162,22 @@ def _mysql_config() -> dict[str, Any]:
     }.items():
         if os.getenv(env_name) is not None:
             config[key] = os.getenv(env_name)
-    if not config.get("database"):
-        config["database"] = "northstar_retail"
-    if not config.get("host") or not config.get("user"):
+
+    if not config.get("host") or not config.get("user") or not config.get("password"):
         raise AppError(
-            "MySQL is not configured. Add host, user, password, and database to "
-            ".streamlit/secrets.toml, then run schema.sql in MySQL."
+            "TiDB Cloud credentials are missing. Add host, port, user, password, "
+            "and database under [mysql] in Streamlit Secrets."
         )
+    config["database"] = config.get("database") or "northstar"
     try:
-        config["port"] = int(config.get("port", 3306))
+        config["port"] = int(config.get("port", 4000))
     except (TypeError, ValueError) as exc:
-        raise AppError("MySQL port must be a valid number.") from exc
-    config.setdefault("connection_timeout", 5)
+        raise AppError("Database port must be a valid number.") from exc
+    config.setdefault("connection_timeout", 15)
     config.setdefault("charset", "utf8mb4")
     config.setdefault("use_unicode", True)
+    # TiDB Cloud requires an encrypted TLS connection.
+    config.setdefault("ssl_disabled", False)
     return config
 
 
@@ -197,37 +199,84 @@ def _connection() -> Iterator[Any]:
         if connection is not None:
             connection.rollback()
         message = getattr(exc, "msg", str(exc))
-        raise AppError(f"MySQL operation failed: {message}") from exc
+        raise AppError(f"TiDB Cloud database error: {message}") from exc
     finally:
         if connection is not None and connection.is_connected():
             connection.close()
 
 
+def _sales_column_map(connection: Any) -> dict[str, str]:
+    """Map the app's standard field names to the actual columns in northstar.sales."""
+    cursor = connection.cursor()
+    try:
+        cursor.execute("SHOW COLUMNS FROM sales")
+        actual = {str(row[0]).lower(): str(row[0]) for row in cursor.fetchall()}
+    finally:
+        cursor.close()
+
+    candidates = {
+        "sale_id": ("sale_id",),
+        "sale_date": ("sale_date",),
+        "item_name": ("item_name",),
+        "brand": ("brand",),
+        "category": ("category",),
+        "units_sold": ("units_sold",),
+        "unit_price": ("unit_price", "price_rs", "price"),
+        "total_revenue": ("total_revenue",),
+        "payment_mode": ("payment_mode",),
+        "customer_type": ("customer_type",),
+        "region": ("region",),
+    }
+    mapped = {}
+    for field, options in candidates.items():
+        for option in options:
+            if option in actual:
+                mapped[field] = actual[option]
+                break
+    required = set(candidates) - {"total_revenue"}
+    missing = sorted(required - set(mapped))
+    if missing:
+        raise AppError(
+            "The northstar.sales table is missing required columns: " + ", ".join(missing)
+        )
+    return mapped
+
+
 def _fetch_sales() -> pd.DataFrame:
-    query = """
-        SELECT sale_id, sale_date, item_name, brand, category, units_sold,
-               unit_price, total_revenue, payment_mode, customer_type, region
-        FROM sales
-        ORDER BY sale_date DESC, sale_id DESC
-    """
     with _connection() as connection:
+        columns = _sales_column_map(connection)
+        select_fields = []
+        for field in [
+            "sale_id", "sale_date", "item_name", "brand", "category", "units_sold",
+            "unit_price", "total_revenue", "payment_mode", "customer_type", "region",
+        ]:
+            if field == "total_revenue" and field not in columns:
+                select_fields.append(
+                    f"(`{columns['units_sold']}` * `{columns['unit_price']}`) AS total_revenue"
+                )
+            elif field in columns:
+                select_fields.append(f"`{columns[field]}` AS `{field}`")
+        query = (
+            "SELECT " + ", ".join(select_fields) + " FROM sales "
+            f"ORDER BY `{columns['sale_date']}` DESC, `{columns['sale_id']}` DESC"
+        )
         cursor = connection.cursor(dictionary=True)
         try:
             cursor.execute(query)
             rows = cursor.fetchall()
         finally:
             cursor.close()
-    columns = [
+
+    columns_out = [
         "sale_id", "sale_date", "item_name", "brand", "category", "units_sold",
         "unit_price", "total_revenue", "payment_mode", "customer_type", "region",
     ]
-    frame = pd.DataFrame(rows, columns=columns)
+    frame = pd.DataFrame(rows, columns=columns_out)
     if not frame.empty:
         frame["sale_date"] = pd.to_datetime(frame["sale_date"])
         for column in ["unit_price", "total_revenue"]:
             frame[column] = pd.to_numeric(frame[column])
     return frame
-
 
 def _clean_text(value: Any, label: str, max_length: int) -> str:
     text = str(value or "").strip()
@@ -291,19 +340,21 @@ def _make_record(
     )
 
 
+def _record_columns(columns: dict[str, str]) -> list[str]:
+    return [columns[name] for name in (
+        "sale_date", "item_name", "brand", "category", "units_sold", "unit_price",
+        "payment_mode", "customer_type", "region",
+    )]
+
+
 def _insert_sale(record: tuple[Any, ...]) -> None:
     with _connection() as connection:
+        columns = _record_columns(_sales_column_map(connection))
+        names = ", ".join(f"`{name}`" for name in columns)
+        placeholders = ", ".join(["%s"] * len(columns))
         cursor = connection.cursor()
         try:
-            cursor.execute(
-                """
-                INSERT INTO sales
-                    (sale_date, item_name, brand, category, units_sold, unit_price,
-                     payment_mode, customer_type, region)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                """,
-                record,
-            )
+            cursor.execute(f"INSERT INTO sales ({names}) VALUES ({placeholders})", record)
             connection.commit()
         finally:
             cursor.close()
@@ -311,15 +362,13 @@ def _insert_sale(record: tuple[Any, ...]) -> None:
 
 def _update_sale(sale_id: int, record: tuple[Any, ...]) -> None:
     with _connection() as connection:
+        columns = _sales_column_map(connection)
+        fields = _record_columns(columns)
+        assignments = ", ".join(f"`{name}`=%s" for name in fields)
         cursor = connection.cursor()
         try:
             cursor.execute(
-                """
-                UPDATE sales SET sale_date=%s, item_name=%s, brand=%s, category=%s,
-                    units_sold=%s, unit_price=%s, payment_mode=%s, customer_type=%s,
-                    region=%s
-                WHERE sale_id=%s
-                """,
+                f"UPDATE sales SET {assignments} WHERE `{columns['sale_id']}`=%s",
                 record + (sale_id,),
             )
             connection.commit()
@@ -329,15 +378,17 @@ def _update_sale(sale_id: int, record: tuple[Any, ...]) -> None:
 
 def _delete_sale(sale_id: int) -> None:
     with _connection() as connection:
+        columns = _sales_column_map(connection)
         cursor = connection.cursor()
         try:
-            cursor.execute("DELETE FROM sales WHERE sale_id=%s", (sale_id,))
+            cursor.execute(
+                f"DELETE FROM sales WHERE `{columns['sale_id']}`=%s", (sale_id,)
+            )
             if cursor.rowcount == 0:
                 raise AppError("That sales record no longer exists. Refresh and try again.")
             connection.commit()
         finally:
             cursor.close()
-
 
 def _money(value: Any) -> str:
     amount = float(value or 0)
@@ -755,21 +806,17 @@ def _parse_import(upload: Any, default_year: int) -> tuple[list[tuple[Any, ...]]
 
 def _insert_many(records: list[tuple[Any, ...]]) -> None:
     with _connection() as connection:
+        columns = _record_columns(_sales_column_map(connection))
+        names = ", ".join(f"`{name}`" for name in columns)
+        placeholders = ", ".join(["%s"] * len(columns))
         cursor = connection.cursor()
         try:
             cursor.executemany(
-                """
-                INSERT INTO sales
-                    (sale_date, item_name, brand, category, units_sold, unit_price,
-                     payment_mode, customer_type, region)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                """,
-                records,
+                f"INSERT INTO sales ({names}) VALUES ({placeholders})", records
             )
             connection.commit()
         finally:
             cursor.close()
-
 
 def _import_export(frame: pd.DataFrame) -> None:
     _page_header("Move data in and out", "Import & export", "Validate CSV uploads and download a portable copy of your records.")
@@ -829,10 +876,9 @@ def _show_connection_help(error: AppError) -> None:
     st.error(str(error))
     with st.expander("Quick setup"):
         st.markdown(
-            "1. Start MySQL and run [`schema.sql`](schema.sql) in your MySQL client.\n"
-            "2. Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml`.\n"
-            "3. Add your MySQL host, user, and password in that local file.\n"
-            "4. Restart Streamlit."
+            "This app connects to the shared TiDB Cloud database. Check the `[mysql]` "
+            "credentials in Streamlit Cloud → Settings → Secrets, then check the "
+            "database error shown above. Visitors do not need to install MySQL or Docker."
         )
 
 
